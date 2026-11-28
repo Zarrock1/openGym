@@ -1,41 +1,73 @@
 #!/bin/sh
-# One-shot setup of openGym on a VPS behind Caddy (automatic HTTPS).
-# Usage, from the repository root:   sh deploy/vps/setup.sh gym.example.com
+# Configure and start openGym behind Caddy.
 set -eu
 
 cd "$(dirname "$0")/../.."
 
+usage() {
+  printf '%s\n' 'Usage: sh deploy/vps/setup.sh [--check] gym.example.com'
+}
+
+check_only=0
+case "${1:-}" in
+  --check) check_only=1; shift ;;
+  -h|--help) usage; exit 0 ;;
+esac
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 1
+fi
+
 DOMAIN="${1:-}"
-if [ -z "$DOMAIN" ]; then
+if [ -z "$DOMAIN" ] && [ "$check_only" -eq 0 ] && [ -t 0 ]; then
   printf 'Domain (e.g. gym.example.com): '
   read -r DOMAIN
 fi
-[ -n "$DOMAIN" ] || { echo "A domain is required: passkeys need HTTPS on a real hostname." >&2; exit 1; }
+DOMAIN=$(printf '%s' "$DOMAIN" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+if [ "${#DOMAIN}" -gt 253 ] || ! printf '%s\n' "$DOMAIN" | LC_ALL=C grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+  echo 'Enter a DNS hostname without a scheme, path or port, e.g. gym.example.com.' >&2
+  exit 1
+fi
 
-command -v docker >/dev/null 2>&1 || { echo "Docker is not installed: curl -fsSL https://get.docker.com | sh" >&2; exit 1; }
+command -v docker >/dev/null 2>&1 || { echo 'Install Docker Engine and the Compose plugin.' >&2; exit 1; }
+docker compose version >/dev/null
 
-if [ -f .env ]; then
-  echo ".env already exists, leaving it as it is."
-else
-  cat > .env <<ENV
+compose() {
+  docker compose -f docker-compose.yml -f deploy/vps/docker-compose.caddy.yml "$@"
+}
+
+if [ ! -e .env ]; then
+  if [ "$check_only" -eq 1 ]; then
+    echo 'Create .env (for example, copy .env.example) and set RP_ID and ORIGIN before checking.' >&2
+    exit 1
+  fi
+  (
+    umask 077
+    set -C
+    cat > .env <<ENV
 RP_ID=$DOMAIN
 ORIGIN=https://$DOMAIN
-# The web container is published on localhost only; Caddy is the way in from outside.
 WEB_PORT=127.0.0.1:8080
 RP_NAME=openGym
-# The first profile created becomes admin. Create yours right after the first start.
+# Create your admin profile promptly, then enable INVITE_ONLY=1 and ALLOW_GUEST=0.
 FIRST_USER_ADMIN=1
-# Once your own profile exists, uncomment both to close the instance to strangers:
-# INVITE_ONLY=1
-# ALLOW_GUEST=0
 ENV
+  )
   echo "Wrote .env for https://$DOMAIN"
 fi
 
-mkdir -p data
-docker compose -f docker-compose.yml -f deploy/vps/docker-compose.caddy.yml pull
-docker compose -f docker-compose.yml -f deploy/vps/docker-compose.caddy.yml up -d
+if ! compose config --environment | grep -Fxq "RP_ID=$DOMAIN" ||
+   ! compose config --environment | grep -Fxq "ORIGIN=https://$DOMAIN"; then
+  echo "Set RP_ID=$DOMAIN and ORIGIN=https://$DOMAIN in the effective Compose environment." >&2
+  exit 1
+fi
+compose config --quiet
+if [ "$check_only" -eq 1 ]; then
+  echo "Compose configuration is valid for https://$DOMAIN."
+  exit 0
+fi
 
-echo
-echo "Done. Open https://$DOMAIN in Safari, create your profile (it becomes admin),"
-echo "then Share -> Add to Home Screen."
+mkdir -p data
+compose pull
+compose up -d
+echo "Open https://$DOMAIN in Safari once Caddy has issued a certificate."

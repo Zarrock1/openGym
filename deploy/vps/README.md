@@ -28,14 +28,16 @@ HTTPS и настоящий домен обязательны: вход по pas
 curl -fsSL https://get.docker.com | sh
 
 # 2. Код
-git clone https://github.com/DuarteSantos8/openGym.git
+git clone --branch server-deployment https://github.com/Zarrock1/openGym.git
 cd openGym
 
 # 3. Запуск: создаёт .env, скачивает готовые образы, поднимает api + web + caddy
 sh deploy/vps/setup.sh gym.example.com
 ```
 
-Через минуту открой `https://gym.example.com`.
+Когда Caddy получит сертификат, открой `https://gym.example.com`.
+
+Если `.env` уже есть, скрипт использует его. Проверь, что `RP_ID=gym.example.com` и `ORIGIN=https://gym.example.com`. Команда `sh deploy/vps/setup.sh --check gym.example.com` проверит конфигурацию с существующим `.env` без скачивания образов и запуска контейнеров.
 
 ## Первый вход и «личный кабинет»
 
