@@ -5,12 +5,15 @@ set -eu
 cd "$(dirname "$0")/../.."
 
 usage() {
-  printf '%s\n' 'Usage: sh deploy/vps/setup.sh [--check] gym.example.com'
+  printf '%s\n' \
+    'Usage: sh deploy/vps/setup.sh [--check] gym.example.com' \
+    '       sh deploy/vps/setup.sh --owner-invite gym.example.com'
 }
 
-check_only=0
+mode=start
 case "${1:-}" in
-  --check) check_only=1; shift ;;
+  --check) mode=check; shift ;;
+  --owner-invite) mode=invite; shift ;;
   -h|--help) usage; exit 0 ;;
 esac
 if [ "$#" -gt 1 ]; then
@@ -19,14 +22,20 @@ if [ "$#" -gt 1 ]; then
 fi
 
 DOMAIN="${1:-}"
-if [ -z "$DOMAIN" ] && [ "$check_only" -eq 0 ] && [ -t 0 ]; then
+if [ -z "$DOMAIN" ] && [ "$mode" = start ] && [ -t 0 ]; then
   printf 'Domain (e.g. gym.example.com): '
   read -r DOMAIN
 fi
 DOMAIN=$(printf '%s' "$DOMAIN" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-if [ "${#DOMAIN}" -gt 253 ] || ! printf '%s\n' "$DOMAIN" | LC_ALL=C grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+invalid_domain() {
   echo 'Enter a DNS hostname without a scheme, path or port, e.g. gym.example.com.' >&2
   exit 1
+}
+case "$DOMAIN" in
+  *[!abcdefghijklmnopqrstuvwxyz0123456789.-]*) invalid_domain ;;
+esac
+if [ "${#DOMAIN}" -gt 253 ] || ! printf '%s\n' "$DOMAIN" | LC_ALL=C grep -Eq '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$'; then
+  invalid_domain
 fi
 
 command -v docker >/dev/null 2>&1 || { echo 'Install Docker Engine and the Compose plugin.' >&2; exit 1; }
@@ -37,8 +46,8 @@ compose() {
 }
 
 if [ ! -e .env ]; then
-  if [ "$check_only" -eq 1 ]; then
-    echo 'Create .env (for example, copy .env.example) and set RP_ID and ORIGIN before checking.' >&2
+  if [ "$mode" != start ]; then
+    echo 'Create .env and set RP_ID and ORIGIN, or run the setup first.' >&2
     exit 1
   fi
   (
@@ -47,27 +56,34 @@ if [ ! -e .env ]; then
     cat > .env <<ENV
 RP_ID=$DOMAIN
 ORIGIN=https://$DOMAIN
-WEB_PORT=127.0.0.1:8080
 RP_NAME=openGym
-# Create your admin profile promptly, then enable INVITE_ONLY=1 and ALLOW_GUEST=0.
-FIRST_USER_ADMIN=1
 ENV
   )
   echo "Wrote .env for https://$DOMAIN"
 fi
 
-if ! compose config --environment | grep -Fxq "RP_ID=$DOMAIN" ||
-   ! compose config --environment | grep -Fxq "ORIGIN=https://$DOMAIN"; then
+effective_environment=$(compose config --environment)
+if ! printf '%s\n' "$effective_environment" | grep -Fxq "RP_ID=$DOMAIN" ||
+   ! printf '%s\n' "$effective_environment" | grep -Fxq "ORIGIN=https://$DOMAIN"; then
   echo "Set RP_ID=$DOMAIN and ORIGIN=https://$DOMAIN in the effective Compose environment." >&2
   exit 1
 fi
 compose config --quiet
-if [ "$check_only" -eq 1 ]; then
-  echo "Compose configuration is valid for https://$DOMAIN."
-  exit 0
-fi
+case "$mode" in
+  check)
+    echo "Compose configuration is valid for https://$DOMAIN."
+    exit 0 ;;
+  invite)
+    compose exec -T api node - print < deploy/vps/owner-invite.cjs
+    exit 0 ;;
+esac
 
-mkdir -p data
 compose pull
+if [ ! -e data/db.json ]; then
+  (umask 077; mkdir -p data)
+  compose run --rm --no-deps -T api node - init < deploy/vps/owner-invite.cjs
+fi
 compose up -d
-echo "Open https://$DOMAIN in Safari once Caddy has issued a certificate."
+echo "Open https://$DOMAIN once Caddy has issued a certificate."
+echo "For a new installation, retrieve the one-time owner invite with:"
+echo "  sh deploy/vps/setup.sh --owner-invite $DOMAIN"

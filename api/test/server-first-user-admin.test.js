@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hashPassword } from '../password.js';
 import { boundPort } from './helpers.mjs';
@@ -76,22 +76,37 @@ let pwHash;
 // still being built, so a test run on its own would otherwise give its user no hash at all.
 before(async () => { pwHash ??= await hashPassword(GOOD); });
 
-async function startServer(t, { env = {}, users = [], creds = [], deviceLinks } = {}) {
+async function startServer(t, { env = {}, users = [], creds = [], deviceLinks, bootstrap = false } = {}) {
   pwHash ??= await hashPassword(GOOD);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gym-fa-'));
+  let child;
+  t.after(() => {
+    child?.kill('SIGKILL');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  const ownerInvite = mode => spawnSync(process.execPath, ['-', mode], {
+    input: fs.readFileSync(path.join(API, '..', 'deploy/vps/owner-invite.cjs')),
+    env: { ...process.env, DATA_DIR: dataDir },
+    encoding: 'utf8'
+  });
+  if (bootstrap) {
+    const initialized = ownerInvite('init');
+    assert.equal(initialized.status, 0, initialized.stderr);
+    assert.equal(initialized.stdout, '');
+  } else {
+    fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({ users, creds, subs: [], invites: [], ...(deviceLinks ? { deviceLinks } : {}) }));
+  }
   fs.writeFileSync(path.join(dataDir, 'secret'), SECRET, { mode: 0o600 });
-  fs.writeFileSync(path.join(dataDir, 'db.json'), JSON.stringify({ users, creds, subs: [], invites: [], ...(deviceLinks ? { deviceLinks } : {}) }));
-  const child = spawn(process.execPath, ['server.js'], {
+  child = spawn(process.execPath, ['server.js'], {
     cwd: API, stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       ...process.env, PORT: '0', DATA_DIR: dataDir, ORIGIN, RP_ID: 'localhost',
       PASSWORD_LOGIN: '1', TRUST_PROXY: '1', INVITE_ONLY: '', ADMIN_UIDS: '', AUDIT_LOG: '1', ...env
     }
   });
-  const h = { api: '', log: '', dataDir };
+  const h = { api: '', log: '', dataDir, ownerInvite };
   child.stdout.on('data', d => h.log += d);
   child.stderr.on('data', d => h.log += d);
-  t.after(() => { child.kill('SIGKILL'); fs.rmSync(dataDir, { recursive: true, force: true }); });
   h.api = `http://127.0.0.1:${await boundPort(child, () => h.log)}`;
   h.req = async (method, p, { body, cookie, ip = '198.51.100.1', headers = {} } = {}) => {
     const r = await fetch(`${h.api}${p}`, {
@@ -116,8 +131,8 @@ const withPassword = (id, name) => user(id, name, { pw: { h: pwHash, set: new Da
 
 
 const registerPassword = (h, name, ip) => h.req('POST', '/api/register/password', { body: { name, password: GOOD }, ip });
-async function registerPasskey(h, name, ip) {
-  const opt = await h.req('POST', '/api/register/options', { body: { name }, ip });
+async function registerPasskey(h, name, ip, code) {
+  const opt = await h.req('POST', '/api/register/options', { body: { name, code }, ip });
   assert.equal(opt.status, 200);
   return h.req('POST', '/api/register/verify', { body: { cid: opt.body.cid, credential: softPasskey().attestation(opt.body.options.challenge) }, ip });
 }
@@ -149,6 +164,28 @@ test('the first passkey registration on an empty instance is the admin, the seco
   assert.equal(second.status, 200);
   assert.equal(second.body.user.admin, false);
   assert.equal('admin' in stored(h, second.body.user.id), false);
+});
+
+test('a VPS owner invite gates registration and is consumed by the first admin', async t => {
+  const h = await startServer(t, {
+    bootstrap: true,
+    env: { FIRST_USER_ADMIN: '1', INVITE_ONLY: '1', ALLOW_GUEST: '0' }
+  });
+  const printed = h.ownerInvite('print');
+  assert.equal(printed.status, 0, printed.stderr);
+  const code = printed.stdout.trim();
+  assert.match(code, /^[0-9A-F]{16}$/);
+  assert.equal(h.ownerInvite('init').status, 0);
+  assert.equal(h.ownerInvite('print').stdout.trim(), code);
+
+  const options = body => h.req('POST', '/api/register/options', { body });
+  assert.equal((await options({ name: 'Stranger' })).status, 403);
+  const owner = await registerPasskey(h, 'Owner', '198.51.100.40', code);
+  assert.equal(owner.status, 200);
+  assert.equal(owner.body.user.admin, true);
+  assert.equal((await options({ name: 'Second', code })).status, 403);
+  assert.equal((await h.req('GET', '/api/admin/users', { cookie: owner.cookie })).status, 200);
+  assert.equal(h.ownerInvite('print').status, 1);
 });
 
 test('unset or FIRST_USER_ADMIN=0 leaves the first profile an ordinary one', async t => {
